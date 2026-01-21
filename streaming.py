@@ -40,15 +40,10 @@ class HallucinationDetector:
     1. Energy Gating: Skip low-energy audio before transcription
     2. Consistency Check: Compare full transcription vs halves
     3. N-gram Detection: Detect abnormal word repetition patterns
-    """
     
-    BLOCKLIST = [
-        "noise",
-        "Amara.org",
-        "Subtitles by",
-        "Translated by",
-        "Copyright",
-    ]
+    Uses pure functions internally for testability - all validation logic
+    is delegated to pure_logic module.
+    """
     
     def __init__(self, model=None):
         """
@@ -71,28 +66,30 @@ class HallucinationDetector:
     
     @staticmethod
     def get_rms(audio: np.ndarray) -> float:
-        """Calculate RMS energy of audio."""
-        if len(audio) == 0:
-            return 0.0
-        return float(np.sqrt(np.mean(audio.astype(np.float32) ** 2)))
+        """Calculate RMS energy of audio. Delegates to pure function."""
+        from pure_logic import get_rms as pure_get_rms
+        return pure_get_rms(audio)
     
     def energy_gate(self, audio: np.ndarray) -> bool:
         """
         Check if audio has enough energy to be speech.
+        Delegates to pure function.
         
         Returns:
             True if audio should be transcribed, False if too quiet
         """
         if not self.energy_gating_enabled:
             return True
-            
-        rms = self.get_rms(audio)
-        return rms >= self.min_rms_threshold
+        
+        from pure_logic import energy_gate as pure_energy_gate
+        return pure_energy_gate(audio, self.min_rms_threshold)
     
     def consistency_check(self, audio: np.ndarray, full_text: str) -> bool:
         """
         Verify transcription by comparing full vs two halves.
         Real speech produces consistent results; hallucinations vary wildly.
+        
+        Note: This must remain here as it requires the ASRModel for inference.
         
         Returns:
             True if transcription is consistent (likely real), False if inconsistent
@@ -103,7 +100,7 @@ class HallucinationDetector:
         if self._model is None:
             return True  # Can't check without model
             
-        if len(audio) < 3200:  # Too short to split (< 0.2s at 16kHz)
+        if len(audio) < 3200:  # Too short to split (<0.2s at 16kHz)
             return True
             
         # Split audio in half
@@ -129,20 +126,16 @@ class HallucinationDetector:
     
     def ngram_check(self, text: str, audio_duration: float = None) -> bool:
         """
-        Detect abnormal word patterns:
-        1. Repetition (same word 4+ times)
-        2. Speaking rate (>9 words/second is impossible)
-        
-        Args:
-            text: Transcription text
-            audio_duration: Duration of audio in seconds (for speaking rate check)
+        Detect abnormal word patterns. Delegates to pure function.
         
         Returns:
             True if text looks normal, False if suspicious pattern detected
         """
         if not self.ngram_detection_enabled:
             return True
-            
+        
+        from pure_logic import check_word_repetition, check_speaking_rate
+        
         if not text or len(text.strip()) < 3:
             return False  # Too short is suspicious
             
@@ -150,69 +143,38 @@ class HallucinationDetector:
         if len(words) < 2:
             return True  # Too few words to check
         
-        # Speaking rate check: Max ~9 words/second (fastest human speech)
+        # Speaking rate check
         if audio_duration and audio_duration > 0.1:
-            words_per_second = len(words) / audio_duration
-            if words_per_second > self.max_words_per_second:
-                return False  # Impossible speaking rate
-            
-        # Check consecutive repetition
-        repeat_count = 1
-        max_repeat = self.max_word_repeat
-        
-        for i in range(1, len(words)):
-            if words[i] == words[i-1]:
-                repeat_count += 1
-                if repeat_count > max_repeat:
-                    return False
-            else:
-                repeat_count = 1
-        
-        # Check overall same-word ratio
-        if len(words) >= 4:
-            from collections import Counter
-            word_counts = Counter(words)
-            _, top_count = word_counts.most_common(1)[0]
-            ratio = top_count / len(words)
-            
-            if ratio > self.max_same_word_ratio and top_count >= 3:
+            if not check_speaking_rate(len(words), audio_duration, self.max_words_per_second):
                 return False
+        
+        # Word repetition check
+        if not check_word_repetition(text, self.max_word_repeat, self.max_same_word_ratio):
+            return False
         
         return True
     
     def is_valid_text(self, text: str, audio_duration: float = None) -> bool:
         """
-        Combined validation: blocklist + n-gram check + speaking rate.
-        (Energy gating and consistency check are done separately on audio)
+        Combined validation using pure function.
+        Delegates to pure_logic.validate_text().
         
         Args:
             text: Transcription text
             audio_duration: Audio duration in seconds (for speaking rate check)
         """
-        if not text:
-            return True
-            
-        text = text.strip()
+        from pure_logic import validate_text
+        from result import Ok
         
-        # Blocklist check
-        lower_text = text.lower()
-        for phrase in self.BLOCKLIST:
-            if phrase.lower() in lower_text:
-                return False
+        result = validate_text(
+            text=text,
+            audio_duration=audio_duration,
+            max_consecutive_repeat=self.max_word_repeat,
+            max_same_word_ratio=self.max_same_word_ratio,
+            max_words_per_second=self.max_words_per_second
+        )
         
-        # N-gram repetition + speaking rate check
-        if not self.ngram_check(text, audio_duration):
-            return False
-        
-        # Character ratio check (Arabic/English)
-        valid_pattern = re.compile(r'[\u0600-\u06FFa-zA-Z0-9\s.,?!\'"\-:;()]')
-        valid_chars = len(valid_pattern.findall(text))
-        total_chars = len(text)
-        
-        if total_chars > 0 and (valid_chars / total_chars) < 0.8:
-            return False
-            
-        return True
+        return isinstance(result, Ok)
 
 
 # Backward compatibility alias
@@ -330,7 +292,7 @@ class StreamingTranscriber:
         self.agreement.reset()
         
         # Initialize specific DF state for this stream
-        if config.noise_removal.enabled:
+        if self.noise_removal_enabled:
             _, self.df_state, _ = init_df(model_base_dir="DeepFilterNet3", config_allow_defaults=True)
         else:
             self.df_state = None
@@ -394,210 +356,136 @@ class StreamingTranscriber:
         if not self._started:
             self.start()
 
-        # Normalize audio
+        # Normalize audio using pure function
+        from pure_logic import normalize_audio
         audio = np.asarray(audio, dtype=np.float32).flatten()
-        if audio.max() > 1.0:
-            audio = audio / 32768.0  # Convert from int16
+        audio = normalize_audio(audio)
         
         # Track raw audio duration for debug flush (independent of processing)
         audio_duration = len(audio) / 16000.0  # Assuming 16kHz sample rate
         self._raw_audio_duration += audio_duration
             
         # --- 1. Dynamic Range Compression (Pedalboard) ---
-        audio = self.processor.process_compressor(audio)
+        if self.processor:
+            audio = self.processor.process_compressor(audio)
             
         # --- 2. DeepFilterNet Noise Removal ---
         if self.df_state is not None and self.noise_removal_enabled:
-             model = get_df_model()
-             device = config.model.device or ("cuda" if torch.cuda.is_available() else "cpu")
+             audio = self._enhance_audio(audio)
              
-             # Prepare tensor
-             audio_tensor = torch.from_numpy(audio).unsqueeze(0) # [1, T]
-             
-             # Resample 16k -> 48k (DF requirement)
-             audio_tensor_48k = torch.nn.functional.interpolate(
-                 audio_tensor.unsqueeze(0), 
-                 scale_factor=3, 
-                 mode='linear', 
-                 align_corners=False
-             ).squeeze(0)
-             
-             # Enhance
-             enhanced_audio_tensor_48k = self._stream_enhance(model, self.df_state, audio_tensor_48k)
-             
-             # Resample 48k -> 16k
-             enhanced_audio_tensor = torch.nn.functional.interpolate(
-                 enhanced_audio_tensor_48k.unsqueeze(0), 
-                 scale_factor=1/3, 
-                 mode='linear', 
-                 align_corners=False
-             ).squeeze(0)
-             
-             # Convert back to numpy
-             audio_out_numpy = enhanced_audio_tensor.squeeze(0).cpu().detach().numpy()
-             
-             # Dry/Wet Mix (Tone down)
-             att = self._noise_removal_attenuation
-             if att < 1.0:
-                 min_len = min(len(audio), len(audio_out_numpy))
-                 audio_out_numpy = audio_out_numpy[:min_len] * att + audio[:min_len] * (1 - att)
-             
-             audio = audio_out_numpy
+        # Normalize again after effects to be safe
+        audio = normalize_audio(audio)
 
-        # --- 3. Noise Gate (Pedalboard) ---
-        # Post-noise removal to mute any remaining low-level noise
-        audio = self.processor.process_noise_gate(audio)
-        
-        # Collect for debug recording
-        self._debug_audio.append(audio)
-
-        # --- 4. VAD Filter ---
-        chunks_to_process = []
-        speech_ended = False
-        
-        if self.vad_enabled:
-            # New VAD logic returns chunks and end-flag
-            chunks_to_process, speech_ended = self.vad.process(audio)
-        else:
-            chunks_to_process = [audio]
-
-        # Add passed chunks to buffer
-        for chunk in chunks_to_process:
-            self.buffer.add(chunk)
-            self._debug_audio_vad.append(chunk)
-
-        results = []
-
-        # Growing Window Strategy
-        # Instead of chopping into fixed chunks, we accumulate and process the
-        # entire window. This preserves context for LocalAgreement.
-        
-        current_duration = self.buffer.duration
-        
-        # Determine if we should run inference
-        # 1. Enough audio accumulated since start or last inference
-        # 2. But don't run too frequently to save compute (e.g. every 1.0s)
-        
-        MIN_INFERENCE_DURATION = 0.5  # seconds
-        
-        should_infer = False
-        
-        if self.buffer.duration >= self._total_audio_duration + MIN_INFERENCE_DURATION:
-             should_infer = True
-             
-        # Force inference if buffer is getting too full (safety)
-        # EARLY COMMITMENT: When buffer approaches capacity, commit current text
-        # and reset to bound latency while preserving all transcribed text
-        # Use instance config for max_buffer_duration
-        soft_limit = self.max_buffer_duration * config.streaming.soft_reset_threshold
-        
-        if self.buffer.duration >= soft_limit:
-            should_infer = True
-            # Force early commitment - treat as end of turn
-            speech_ended = True
-             
-        if should_infer:
-            chunk = self.buffer.get_current_window()
-            if chunk:
-                result = self._process_chunk(chunk)
-                if result:
-                    results.append(result)
-                    if self.on_result:
-                        self.on_result(result)
-
-        # --- Periodic Debug Audio Flush ---
-        # Check if we should flush debug audio based on time elapsed
-        # Must be done BEFORE speech_ended reset to avoid timing issues
-        
-        # Debug: Log audio duration tracking
+        # --- 3. Debug Audio Accumulation (Post-Enhancement) ---
         if self.debug_audio_enabled:
-            elapsed_since_flush = self._raw_audio_duration - self._last_debug_flush_time
-            print(f"DEBUG flush check: raw_duration={self._raw_audio_duration:.2f}s, last_flush={self._last_debug_flush_time:.2f}s, elapsed={elapsed_since_flush:.2f}s, interval={self.debug_audio_interval}s")
+            # Keep last 60s max to avoid memory issues
+            if len(self._debug_audio) > 600: # 600 chunks * 0.1s = 60s
+                 self._debug_audio.pop(0)
+            self._debug_audio.append(audio)
+
+        # --- 4. Voice Activity Detection ---
+        # Delegate to VAD state machine (which now uses pure functions)
+        vad_chunks, speech_ended = self.vad.process(audio)
         
-        if self.debug_audio_enabled and self._raw_audio_duration - self._last_debug_flush_time >= self.debug_audio_interval:
-            print(f"DEBUG: Triggering debug audio flush at {self._raw_audio_duration:.2f}s")
-            full_uri, vad_uri = self.get_debug_audio(clear=True)
-            self._last_debug_flush_time = self._raw_audio_duration
-            
-            print(f"DEBUG: Got debug audio URIs - full: {bool(full_uri)}, vad: {bool(vad_uri)}, results count: {len(results)}")
-            
-            # If we have results, attach debug audio to the last one
-            # Otherwise create a minimal result just for debug audio
-            if results and (full_uri or vad_uri):
-                results[-1].debug_audio_file = full_uri
-                results[-1].debug_audio_file_vad = vad_uri
-                print(f"DEBUG: Attached debug audio to existing result")
-            elif full_uri or vad_uri:
-                # Create a debug-only result
-                print(f"DEBUG: Creating debug-only result")
-                results.append(StreamingResult(
-                    text="",
-                    confirmed_text=self.agreement._confirmed if hasattr(self.agreement, '_confirmed') else "",
-                    pending_text="",
-                    is_final=False,
-                    debug_audio_file=full_uri,
-                    debug_audio_file_vad=vad_uri,
-                ))
+        results = []
+        
+        for chunk_audio in vad_chunks:
+             # Add to buffer
+             self.buffer.add(chunk_audio)
+             
+             # Accumulate VAD-gated audio for debug
+             if self.debug_audio_enabled:
+                 if len(self._debug_audio_vad) > 600:
+                     self._debug_audio_vad.pop(0)
+                 self._debug_audio_vad.append(chunk_audio)
 
-        # If speech ended (transition from speech to silence), finalize
+        # --- 5. Process Content in Buffer ---
+        # Get accumulated window (growing window approach)
+        window_chunk = self.buffer.get_current_window()
+        
+        if window_chunk:
+             # Check hallucination gating (pure function via HallucinationDetector)
+             # Only gate if we are at the very start of an utterance to avoid cutting off soft starts
+             if self.buffer.duration < 1.0:
+                 if not self.hallucination_detector.energy_gate(window_chunk.audio):
+                      # Skip processing if too quiet
+                      return []
+
+             # Transcribe
+             result = self._transcribe_window(window_chunk.audio)
+             if result:
+                 results.append(result)
+        
+        # --- 6. Handle End of Utterance ---
         if speech_ended:
-            # Get final snapshot (mark as final)
-            chunk = self.buffer.get_current_window()
-            if chunk:
-                # Manually set is_final on the chunk
-                chunk.is_final = True
-                result = self._process_chunk(chunk)
-                if result:
-                    results.append(result)
-                    if self.on_result:
-                        self.on_result(result)
-
-            # Reset for next utterance
+            # Force final processing of buffer
+            final_window = self.buffer.get_current_window()
+            if final_window:
+                final_result = self._transcribe_window(final_window.audio, is_final=True)
+                if final_result:
+                    results.append(final_result)
+            
+            # Reset buffer/agreement for next utterance
             self.buffer.clear()
             self.agreement.reset()
-            self._total_audio_duration = 0  # Reset tracker
             
-            # NOTE: Do NOT reset _raw_audio_duration and _last_debug_flush_time here!
-            # Debug audio should accumulate across buffer resets (soft-limit triggers)
-            # Only reset when connection closes or explicit stop
-
         return results
 
-    def _process_chunk(self, chunk: AudioChunk) -> StreamingResult | None:
-        """Process a single audio chunk with hallucination detection."""
+    def _enhance_audio(self, audio: np.ndarray) -> np.ndarray:
+        """Apply DeepFilterNet noise removal."""
+        try:
+            model = get_df_model()
+            
+            # Prepare tensor
+            audio_tensor = torch.from_numpy(audio).unsqueeze(0) # [1, T]
+            
+            # Resample 16k -> 48k (DF requirement)
+            audio_tensor_48k = torch.nn.functional.interpolate(
+                audio_tensor.unsqueeze(0), 
+                scale_factor=3, 
+                mode='linear', 
+                align_corners=False
+            ).squeeze(0)
+            
+            # Enhance
+            enhanced_audio_tensor_48k = self._stream_enhance(model, self.df_state, audio_tensor_48k)
+            
+            # Resample 48k -> 16k
+            enhanced_audio_tensor = torch.nn.functional.interpolate(
+                enhanced_audio_tensor_48k.unsqueeze(0), 
+                scale_factor=1/3, 
+                mode='linear', 
+                align_corners=False
+            ).squeeze(0)
+            
+            # Convert back to numpy
+            return enhanced_audio_tensor.squeeze(0).cpu().detach().numpy()
+            
+        except Exception as e:
+            print(f"Error in noise removal: {e}")
+            return audio  # Return original on error
+
+    def _transcribe_window(self, audio: np.ndarray, is_final: bool = False) -> StreamingResult | None:
+        """Transcribe audio window with hallucination checks."""
         
-        # 1. Energy Gating: Skip if audio is too quiet
-        if not self.hallucination_detector.energy_gate(chunk.audio):
-            # Return empty result (silence)
-            return StreamingResult(
-                text="",
-                confirmed_text=self.agreement._confirmed,
-                pending_text="",
-                is_final=chunk.is_final,
-                latency_ms=0,
-                audio_duration=chunk.end_time,
-            )
+        # 1. Transcribe (with optional language override)
+        transcribe_result = self.model.transcribe_audio(audio, lang=self.lang)
         
-        # 2. Transcribe (with optional language override)
-        transcribe_result = self.model.transcribe_audio(chunk.audio, lang=self.lang)
-        
-        # 3. N-gram, blocklist, and speaking rate check
-        audio_duration = chunk.end_time - chunk.start_time
-        if not self.hallucination_detector.is_valid_text(transcribe_result.text, audio_duration):
+        # 2. N-gram, blocklist, and speaking rate check
+        audio_duration_sec = len(audio) / 16000.0
+        if not self.hallucination_detector.is_valid_text(transcribe_result.text, audio_duration_sec):
             transcribe_result.text = ""
         
-        # 4. Consistency Check (for non-empty, non-final results)
-        if transcribe_result.text and not chunk.is_final:
-            if not self.hallucination_detector.consistency_check(chunk.audio, transcribe_result.text):
+        # 3. Consistency Check (for non-empty, non-final results)
+        if transcribe_result.text and not is_final:
+            if not self.hallucination_detector.consistency_check(audio, transcribe_result.text):
                 # Inconsistent = likely hallucination
                 transcribe_result.text = ""
-
-        self._total_audio_duration = chunk.end_time
 
         # Run through LocalAgreement
         agreement_result = self.agreement.process(
             transcribe_result.text,
-            is_final=chunk.is_final,
+            is_final=is_final,
         )
 
         return StreamingResult(
@@ -606,7 +494,7 @@ class StreamingTranscriber:
             pending_text=agreement_result.pending_text,
             is_final=agreement_result.is_final,
             latency_ms=transcribe_result.latency * 1000,
-            audio_duration=chunk.end_time,
+            audio_duration=self.buffer.duration,
         )
 
     def _stream_enhance(self, model, df_state, audio):

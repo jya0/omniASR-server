@@ -68,6 +68,9 @@ class AudioBuffer:
     """
     Ring buffer for audio with Growing Window approach for streaming ASR.
 
+    Uses pure functions internally for testability - buffer operations
+    are delegated to pure_logic module.
+    
     Handles:
     - Accumulating incoming audio
     - Returning entire buffer window for processing
@@ -83,70 +86,61 @@ class AudioBuffer:
         self.max_duration = max_duration or config.streaming.max_buffer_duration
         self.max_samples = int(self.max_duration * self.sample_rate)
 
-        # Buffer state
-        self._buffer: list[np.ndarray] = []
-        self._total_samples = 0
-        self._stream_time = 0.0    # total time in stream
+        # Import pure state class
+        from pure_logic import AudioBufferState
+        
+        # Buffer state - use immutable state from pure_logic
+        self._state = AudioBufferState.initial()
+        self._stream_time = 0.0
 
     def add(self, audio: np.ndarray) -> None:
-        """Add audio samples to the buffer."""
+        """Add audio samples to the buffer. Delegates to pure function."""
+        from pure_logic import buffer_add
+        
         audio = np.asarray(audio, dtype=np.float32).flatten()
-        self._buffer.append(audio)
-        self._total_samples += len(audio)
-        self._stream_time = self._total_samples / self.sample_rate
-
-        # Prevent unbounded growth
-        if self._total_samples > self.max_samples:
-            self._trim_buffer()
-
-    def _trim_buffer(self) -> None:
-        """Trim old audio from buffer."""
-        # Keep only recent audio
-        keep_samples = self.max_samples // 2
-
-        full_buffer = self._get_full_buffer()
-        if len(full_buffer) > keep_samples:
-            trimmed = full_buffer[-keep_samples:]
-            self._buffer = [trimmed]
-            self._processed_until = max(0, self._processed_until - (len(full_buffer) - keep_samples))
-            self._total_samples = len(trimmed)
-
-    def _get_full_buffer(self) -> np.ndarray:
-        """Concatenate all buffer segments."""
-        if not self._buffer:
-            return np.array([], dtype=np.float32)
-        return np.concatenate(self._buffer)
+        self._state = buffer_add(self._state, audio, self.max_samples)
+        self._stream_time = self._state.total_samples / self.sample_rate
 
     def get_current_window(self) -> AudioChunk | None:
         """
         Get all accumulated audio in the buffer (Growing Window).
-        Does NOT advance the processed pointer.
+        Delegates to pure function.
         """
-        full = self._get_full_buffer()
-        if len(full) == 0:
+        from pure_logic import buffer_get_window
+        
+        chunk = buffer_get_window(self._state, self.sample_rate)
+        if chunk is None:
             return None
-            
+        
+        # Convert from pure_logic.AudioChunk to local AudioChunk
         return AudioChunk(
-            audio=full,
-            start_time=0.0,  # Relative to start of buffer/utterance
-            end_time=len(full) / self.sample_rate,
-            is_final=False
+            audio=chunk.audio,
+            start_time=chunk.start_time,
+            end_time=chunk.end_time,
+            is_final=chunk.is_final
         )
 
     def clear(self) -> None:
-        """Clear the buffer."""
-        self._buffer = []
-        self._total_samples = 0
+        """Clear the buffer. Delegates to pure function."""
+        from pure_logic import buffer_clear
+        self._state = buffer_clear()
 
     @property
     def duration(self) -> float:
         """Total duration of audio in buffer."""
-        return self._total_samples / self.sample_rate
-
+        return self._state.total_samples / self.sample_rate
+    
+    # Backward compatibility
     @property
-    def unprocessed_duration(self) -> float:
-        """Duration of unprocessed audio."""
-        return (self._total_samples - self._processed_until) / self.sample_rate
+    def _total_samples(self) -> int:
+        """Get total samples (for backward compatibility)."""
+        return self._state.total_samples
+    
+    @property
+    def _buffer(self) -> list[np.ndarray]:
+        """Get buffer segments (for backward compatibility)."""
+        return list(self._state.segments)
+
 
 
 class VADState:
@@ -160,6 +154,9 @@ class VAD:
     """
     Advanced Voice Activity Detection with State Machine.
     Filters short events and manages hangover (silence tail).
+    
+    Uses pure functions internally for testability - state transitions
+    are delegated to pure_logic.vad_process().
     
     States:
     - IDLE: Waiting for speech. Drops audio.
@@ -189,18 +186,17 @@ class VAD:
         else:
             self.ten_vad = None
 
-        # State Machine
-        self.state = VADState.IDLE
-        self._candidate_buffer: list[np.ndarray] = []
-        self._candidate_duration: float = 0.0
-        self._hangover_samples = 0
+        # Import pure state class
+        from pure_logic import VADState as PureVADState
+        
+        # State Machine - use immutable state from pure_logic
+        self._pure_state = PureVADState.initial()
         self._is_speaking = False
 
     def get_rms(self, audio: np.ndarray) -> float:
-        """Calculate RMS energy of audio."""
-        if len(audio) == 0:
-            return 0.0
-        return float(np.sqrt(np.mean(audio.astype(np.float32) ** 2)))
+        """Calculate RMS energy of audio. Delegates to pure function."""
+        from pure_logic import get_rms
+        return get_rms(audio)
 
     def _get_raw_decision(self, audio: np.ndarray) -> bool:
         """Get raw VAD decision for chunk."""
@@ -213,82 +209,40 @@ class VAD:
     def process(self, audio: np.ndarray) -> tuple[list[np.ndarray], bool]:
         """
         Process audio chunk through VAD State Machine.
+        Delegates to pure_logic.vad_process().
 
         Returns:
             (chunks, speech_ended):
             - chunks: List of audio chunks to be processed/buffered (if any)
-            - speech_ended: True if a confirmed speech segment just finished (transition from Hangover to Idle)
+            - speech_ended: True if a confirmed speech segment just finished
         """
+        from pure_logic import vad_process
+        
         is_speech_raw = self._get_raw_decision(audio)
         
-        output_chunks = []
-        speech_ended = False
-
-        if self.state == VADState.IDLE:
-            if is_speech_raw:
-                self.state = VADState.PRE_SPEECH
-                self._candidate_buffer.append(audio)
-                self._candidate_duration += len(audio) / self.sample_rate
-            # Else: Drop audio (Silence/Noise)
-            self._is_speaking = False
-
-        elif self.state == VADState.PRE_SPEECH:
-            if is_speech_raw:
-                self._candidate_buffer.append(audio)
-                self._candidate_duration += len(audio) / self.sample_rate
-                
-                # Check if enough duration to confirm speech
-                if self._candidate_duration >= self.min_speech_duration:
-                    self.state = VADState.SPEECH
-                    # Flush candidate buffer
-                    output_chunks.extend(self._candidate_buffer)
-                    self._candidate_buffer = []
-                    self._candidate_duration = 0.0
-                    self._is_speaking = True
-            else:
-                # Lost speech before confirmation -> False alarm / Short click
-                # Discard buffer and return to IDLE
-                self.state = VADState.IDLE
-                self._candidate_buffer = []
-                self._candidate_duration = 0.0
-                self._is_speaking = False
-
-        elif self.state == VADState.SPEECH:
-            if is_speech_raw:
-                output_chunks.append(audio)
-                self._is_speaking = True
-            else:
-                # Speech detected false -> Enter HANGOVER
-                self.state = VADState.HANGOVER
-                self._hangover_samples = len(audio) # Initialize with current chunk
-                output_chunks.append(audio) # Keep this chunk as part of tail
-                self._is_speaking = True # Still "speaking" logically for the system
-
-        elif self.state == VADState.HANGOVER:
-            if is_speech_raw:
-                # Resumed speaking
-                self.state = VADState.SPEECH
-                output_chunks.append(audio)
-                self._is_speaking = True
-            else:
-                # Continuing silence
-                output_chunks.append(audio)
-                self._hangover_samples += len(audio)
-                
-                if self._hangover_samples >= (self.silence_duration * self.sample_rate):
-                    # Hangover finished -> End of utterance
-                    self.state = VADState.IDLE
-                    speech_ended = True
-                    self._is_speaking = False
-
+        # Delegate to pure function
+        new_state, output_chunks, speech_ended = vad_process(
+            state=self._pure_state,
+            audio=audio,
+            is_speech_raw=is_speech_raw,
+            min_speech_duration=self.min_speech_duration,
+            silence_duration=self.silence_duration,
+            sample_rate=self.sample_rate
+        )
+        
+        # Update internal state
+        self._pure_state = new_state
+        
+        # Update speaking flag based on state
+        from pure_logic import IDLE
+        self._is_speaking = (new_state.mode != IDLE)
+        
         return output_chunks, speech_ended
 
     def reset(self) -> None:
         """Reset VAD state."""
-        self.state = VADState.IDLE
-        self._candidate_buffer = []
-        self._candidate_duration = 0.0
-        self._hangover_samples = 0
+        from pure_logic import VADState as PureVADState
+        self._pure_state = PureVADState.initial()
         self._is_speaking = False
         if self.ten_vad:
             self.ten_vad.reset()
@@ -297,3 +251,12 @@ class VAD:
     def is_speaking(self) -> bool:
         """Check if currently in speech OR hangover."""
         return self._is_speaking
+    
+    # Backward compatibility properties
+    @property
+    def state(self) -> int:
+        """Get current state (for backward compatibility)."""
+        # Map pure state mode to legacy VADState constants
+        mode_to_int = {"IDLE": 0, "PRE_SPEECH": 1, "SPEECH": 2, "HANGOVER": 3}
+        return mode_to_int.get(self._pure_state.mode, 0)
+
